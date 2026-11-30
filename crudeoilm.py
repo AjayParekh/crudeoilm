@@ -417,9 +417,20 @@ def compute_master_confluence(price, chain, ds, macro):
             if adjusted > price["pct"]: wti_score = 1.0
             elif adjusted < price["pct"]: wti_score = -1.0
 
-    # STRICT VETO LOGIC
+    # STRICT VETO + OTM RESISTANCE CHECK
     decision, reason = "NO TRADE", "Indicators mixed."
     
+    # 1. Check for massive OTM Call writing (The Trap)
+    if ds:
+        atm_idx = sorted(chain["strike"].unique()).index(ds["atm"])
+        otm_strike = sorted(chain["strike"].unique())[atm_idx + 1]
+        otm_row = chain[chain["strike"] == otm_strike].iloc[0]
+        if otm_row["call_chg"] > 5000 and otm_row["call_chg"] > abs(otm_row["put_chg"]) * 1.5:
+            decision = "NO TRADE"
+            reason = f"🛑 OTM Resistance Trap: Massive Call writing at {otm_strike} will block any upward move."
+            return {"decision": decision, "reason": reason, "final_score": -0.5, "oi_score": oi_score, "vol_score": vol_score, "pa_score": pa_score, "wti_score": wti_score}
+
+    # 2. Normal Strict Veto
     if oi_score > 0.2 and vol_score > 0 and pa_score > 0:
         decision, reason = "CONFIRM BUY", "Bullish OI + Vol + PA align."
     elif oi_score < -0.2 and vol_score < 0 and pa_score < 0:
@@ -493,9 +504,11 @@ else:
 if master:
     action = master.get("decision", "NO TRADE")
     score_val = master.get("final_score", 0.0)
+    reason = master.get("reason", "")
 else:
     action = "NO TRADE"
     score_val = 0.0
+    reason = ""
 
 direction_text = "BULLISH" if "BUY" in action else "BEARISH" if "SELL" in action else "SIDEWAYS"
 
@@ -510,14 +523,15 @@ st.markdown(f'''
     <p style="font-size: 1.2rem; margin-top: 10px;">
         Direction: <b>{direction_text}</b> | Confluence Score: <b>{score_val:+.2f}</b>
     </p>
+    <p style="font-size: 1rem; margin-top: 5px;">{reason}</p>
 </div>
 ''', unsafe_allow_html=True)
 
 # ==============================
-# NEW: MOMENTUM OI SCANNER (FIXED)
+# NEW: MOMENTUM OI SCANNER (NET ZONE DOMINANCE)
 # ==============================
 st.markdown("### 🚀 Momentum OI Scanner (ATM ± 2 Strikes)")
-st.markdown("Calculates the **Dominance %** of Put writing vs Call writing. A sudden surge > 60% or drop < 40% indicates a high-probability directional breakout.")
+st.markdown("Calculates the **Net Dominance %** across the 5 strikes. A sudden surge > 60% or drop < 40% indicates a high-probability directional breakout.")
 
 if chain is not None and not chain.empty:
     d = chain[chain["has_chg"]].copy()
@@ -531,10 +545,16 @@ if chain is not None and not chain.empty:
         near_strikes = strikes[start_idx:end_idx]
         
         mom_rows = []
+        total_c_chg = 0
+        total_p_chg = 0
+        
         for s in near_strikes:
             row = d[d["strike"] == s].iloc[0]
             c_chg = row["call_chg"]
             p_chg = row["put_chg"]
+            
+            total_c_chg += c_chg
+            total_p_chg += p_chg
             
             total_chg = abs(c_chg) + abs(p_chg)
             if total_chg > 0:
@@ -568,22 +588,23 @@ if chain is not None and not chain.empty:
             if "BEARISH" in val: return 'color: red; font-weight: bold;'
             return 'color: gray;'
             
-        # SAFE RENDERING FOR PANDAS VERSION COMPATIBILITY
         try:
-            # Try newer Pandas .map()
             styled_df = mom_df.style.map(color_signal, subset=["Momentum Signal"])
         except AttributeError:
-            # Fallback to older Pandas .applymap()
             styled_df = mom_df.style.applymap(color_signal, subset=["Momentum Signal"])
             
         st.dataframe(styled_df.format({"Strike": "{:.2f}"}), use_container_width=True)
         
-        # Quick alert logic
-        for _, r in mom_df.iterrows():
-            if "BULLISH" in r["Momentum Signal"]:
-                st.success(f"🚨 **Immediate Move Alert**: Strike {r['Strike']} has {r['Put Dominance %']} Put writing dominance. Expect an upward thrust.")
-            elif "BEARISH" in r["Momentum Signal"]:
-                st.error(f"🚨 **Immediate Move Alert**: Strike {r['Strike']} has {r['Put Dominance %']} Call writing dominance. Expect a downward thrust.")
+        # NET ZONE DOMINANCE CALCULATION
+        net_total = abs(total_c_chg) + abs(total_p_chg)
+        net_put_dom = (abs(total_p_chg) / net_total * 100) if net_total > 0 else 50.0
+        
+        if net_put_dom >= 60:
+            st.success(f"🚨 **Zone Bias: STRONG BULLISH** ({net_put_dom:.1f}% Net Put Dominance). The entire ATM±2 zone is dominated by Put writing. Upward thrust highly likely.")
+        elif net_put_dom <= 40:
+            st.error(f"🚨 **Zone Bias: STRONG BEARISH** ({net_put_dom:.1f}% Net Call Dominance). The entire ATM±2 zone is dominated by Call writing. Downward thrust highly likely.")
+        else:
+            st.warning(f"⚪ **Zone Bias: TRAPPED** ({net_put_dom:.1f}% Net Dominance). Buyers and sellers are fighting (ITM support vs OTM resistance). Avoid trading until a breakout occurs.")
             
     else:
         st.info("No strike data available for momentum scan.")
